@@ -166,12 +166,57 @@ router.put('/:id', authMiddleware, async (req, res) => {
         await allocation.populate('employee', 'name email employeeId contact');
         await allocation.populate('assignedBy', 'name email');
 
+        // Auto-create WageRecord when work is completed
+        if (status === 'completed' && allocation.calculatedWage > 0 && allocation.paymentStatus !== 'paid') {
+            try {
+                const WageRecord = require('../models/WageRecord');
+                const now = new Date();
+                const wageRecord = new WageRecord({
+                    employeeId: allocation.employee._id || allocation.employee,
+                    periodStart: now,
+                    periodEnd: now,
+                    totalUnits: allocation.unitsCompleted,
+                    totalHours: 0,
+                    calculatedAmount: allocation.calculatedWage,
+                    status: 'paid',
+                    generatedBy: req.userId
+                });
+                await wageRecord.save();
+
+                // Mark allocation as paid
+                allocation.paymentStatus = 'paid';
+                await allocation.save();
+
+                console.log(`✅ Auto wage record created for allocation ${allocation._id}: ₹${allocation.calculatedWage}`);
+            } catch (wageErr) {
+                // Don't fail the whole request if wage record creation fails
+                console.error('Auto wage record creation error:', wageErr);
+            }
+        }
+
         res.json({
             message: 'Allocation updated successfully',
-            allocation
+            allocation,
+            wageAutoRecorded: status === 'completed' && allocation.calculatedWage > 0
         });
     } catch (error) {
         console.error('Update allocation error:', error);
+        res.status(500).json({ message: 'Server error' });
+    }
+});
+
+// Get all completed allocations (supervisor only)
+router.get('/completed', authMiddleware, supervisorOnly, async (req, res) => {
+    try {
+        const completedAllocations = await Allocation.find({ status: 'completed' })
+            .populate('job')
+            .populate('employee', 'name email employeeId contact')
+            .populate('assignedBy', 'name email')
+            .sort({ completedAt: -1 });
+
+        res.json(completedAllocations);
+    } catch (error) {
+        console.error('Get completed allocations error:', error);
         res.status(500).json({ message: 'Server error' });
     }
 });
@@ -204,11 +249,24 @@ router.get('/stats/overview', authMiddleware, supervisorOnly, async (req, res) =
             status: { $in: ['assigned', 'in-progress'] }
         });
 
+        // Get total wages paid
+        const WageRecord = require('../models/WageRecord');
+        const wageStats = await WageRecord.aggregate([
+            {
+                $group: {
+                    _id: null,
+                    total: { $sum: '$calculatedAmount' }
+                }
+            }
+        ]);
+        const totalWagesPaid = wageStats.length > 0 ? wageStats[0].total : 0;
+
         res.json({
             totalEmployees,
             activeJobs,
             completedToday,
-            pendingAllocations
+            pendingAllocations,
+            totalWagesPaid
         });
     } catch (error) {
         console.error('Get stats error:', error);
